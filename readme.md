@@ -1,4 +1,4 @@
-# UP Mac :balloon: [![Build Status](https://travis-ci.com/rodrigobdz/up-mac.svg?branch=master)](https://travis-ci.com/rodrigobdz/up-mac)
+# UP Mac :balloon:
 
 **UP**grade your **Mac** programs via CLI.
 
@@ -6,14 +6,18 @@
 
 If installed, the following programs will be upgraded:
 
-- [brew](https://brew.sh/)
-- [npm](https://www.npmjs.com/)
-- [yarn](https://yarnpkg.com/lang/en/)
+- [brew](https://brew.sh/) formulae and casks
+- [yarn](https://classic.yarnpkg.com/) 1 global packages
 - [mas](https://github.com/mas-cli/mas)
 - [gem](https://rubygems.org)
-- [fisher](https://github.com/fisherman/fisherman)
+- [fisher](https://github.com/jorgebucaran/fisher) plugins
 - [dotfiles](https://github.com/thoughtbot/dotfiles)
 - [tldr](https://github.com/tldr-pages/tldr)
+- [gh](https://cli.github.com/) extensions
+- [z](https://github.com/jethrokuan/z) directory cache
+
+A step that fails does not stop the others. Failed steps are listed at the
+end, the exit code is `1` and the output of each step is in `log/`.
 
 ### Optional
 
@@ -34,7 +38,7 @@ yarn autoclean --init
 - Download script
 
 ```sh
-curl --remote-name https://raw.githubusercontent.com/rodrigobdz/up-mac/master/up-mac
+curl --remote-name https://raw.githubusercontent.com/rodrigobdz/up-mac/main/up-mac
 ```
 
 - Run script
