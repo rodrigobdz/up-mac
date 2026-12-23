@@ -9,19 +9,27 @@ set -o nounset
 LOG_DIR=$(dirname "$0")/log
 readonly LOG_DIR
 
+# Upgrade without the confirmation prompt of Homebrew's ask mode
+export HOMEBREW_NO_ASK=1
+
+# Names and process ids of steps running in the background
+BG_NAMES=()
+BG_PIDS=()
+
+# Names of steps that exited with an error
+FAILED_STEPS=()
+
 fancy_echo() {
   echo
   echo "==> $1"
   echo
 }
 
-# Check if command exists in path and is executable,
-# otherwise skip.
+# Check if command exists in path, otherwise skip.
 entrypoint() {
   local -r cmd="$1"
 
-  # shellcheck disable=2086
-  if [ -x "$(command -v $cmd)" ]; then
+  if command -v "$cmd" >/dev/null; then
     fancy_echo "$cmd up"
     return
   fi
@@ -31,115 +39,202 @@ entrypoint() {
   return 1
 }
 
+# Run a command in the background and log its output to $LOG_DIR/<name>.log
+run_in_background() {
+  local -r name="$1"
+  shift
+
+  "$@" &>"$LOG_DIR/$name.log" &
+  BG_NAMES+=("$name")
+  BG_PIDS+=("$!")
+}
+
+# Wait for all background steps and record the ones that failed.
+wait_for_background() {
+  local i
+
+  # Guard needed because bash 3.2 treats an empty array as unset
+  if [ "${#BG_PIDS[@]}" -eq 0 ]; then
+    return
+  fi
+
+  for i in "${!BG_PIDS[@]}"; do
+    wait "${BG_PIDS[$i]}" || FAILED_STEPS+=("${BG_NAMES[$i]}")
+  done
+}
+
 welcome() {
   fancy_echo "up-mac"
   mkdir -p "$LOG_DIR"/
 }
 
-brew_up() {
-  entrypoint brew || return
+# Upgrade outdated formulae one by one, so that a formula that fails to
+# upgrade does not prevent the others from being upgraded.
+brew_upgrade_formulae_individually() {
+  local formula
+  local outdated
+  local failed=()
 
-  {
-    fancy_echo "Updating and upgrading Homebrew"
-    brew update && brew upgrade && brew cleanup --prune=all
+  outdated=$(brew outdated --formula --quiet) || return
 
-    fancy_echo "brew cask up"
-    brew upgrade --cask --greedy
-  } 2>&1 | tee "$LOG_DIR"/brew.log
-}
+  while IFS= read -r formula; do
+    [ -n "$formula" ] || continue
+    brew upgrade --formula "$formula" </dev/null || failed+=("$formula")
+  done <<<"$outdated"
 
-npm_up() {
-  entrypoint npm || return
-
-  fancy_echo "Upgrading global npm version"
-  npm install --global npm@latest
-
-  fancy_echo "Upgrading global npm packages"
-  npm update --global &>"$LOG_DIR"/npm.log &
-}
-
-yarn_up() {
-  entrypoint yarn || return
-
-  {
-    cd "$(yarn global dir)" &&
-      fancy_echo "Cleaning yarn cache" &&
-      yarn cache --force clean &&
-      fancy_echo "Removing global yarn modules" &&
-      rm -rf node_modules/ &&
-      fancy_echo "Installing yarn modules" &&
-      yarn install &&
-      fancy_echo "Upgrading yarn modules" &&
-      yarn upgrade &&
-      fancy_echo "Autocleaning yarn" &&
-      yarn autoclean --force
-  } &>"$LOG_DIR"/yarn.log &
-}
-
-mas_up() {
-  entrypoint mas || return
-
-  fancy_echo "Upgrading Mac App Store apps"
-  mas upgrade &>"$LOG_DIR"/mas.log &
-}
-
-backup_fish() {
-  local -r fish_home="$HOME/.config/fish"
-  fancy_echo "Backing up fish home under $fish_home"
-
-  if [ ! -d "$fish_home" ]; then
-    fancy_echo "Skipping fish backup because directory $fish_home does not exist"
+  if [ "${#failed[@]}" -eq 0 ]; then
     return
   fi
 
-  fancy_echo "Backing up fish functions under $fish_home/functions to /tmp/fish_functions.bak"
-  cp -r "$fish_home/functions" "/tmp/fish_functions.bak"
+  fancy_echo "Formulae that failed to upgrade: ${failed[*]}"
+  return 1
+}
+
+brew_upgrade() {
+  local status=0
+
+  fancy_echo "Updating Homebrew"
+  brew update || status=1
+
+  fancy_echo "Upgrading formulae"
+  if ! brew upgrade --formula; then
+    # brew aborts the whole upgrade at the first formula that fails
+    fancy_echo "Upgrade aborted, retrying formula by formula"
+    brew_upgrade_formulae_individually || status=1
+  fi
+
+  fancy_echo "Upgrading casks"
+  brew upgrade --cask --greedy || status=1
+
+  fancy_echo "Cleaning up Homebrew"
+  brew cleanup --prune=all || status=1
+
+  return "$status"
+}
+
+brew_up() {
+  entrypoint brew || return 0
+
+  brew_upgrade 2>&1 | tee "$LOG_DIR"/brew.log || FAILED_STEPS+=("brew")
+}
+
+npm_up() {
+  entrypoint npm || return 0
+
+  fancy_echo "Upgrading global npm version"
+  npm install --global npm@latest || FAILED_STEPS+=("npm")
+
+  fancy_echo "Upgrading global npm packages"
+  run_in_background npm npm update --global
+}
+
+yarn_upgrade_global() {
+  cd "$1" &&
+    fancy_echo "Cleaning yarn cache" &&
+    yarn cache --force clean &&
+    fancy_echo "Removing global yarn modules" &&
+    rm -rf node_modules/ &&
+    fancy_echo "Installing yarn modules" &&
+    yarn install &&
+    fancy_echo "Upgrading yarn modules" &&
+    yarn upgrade &&
+    fancy_echo "Autocleaning yarn" &&
+    yarn autoclean --force
+}
+
+yarn_up() {
+  entrypoint yarn || return 0
+
+  local global_dir
+
+  # Global packages exist only in yarn 1
+  if ! global_dir=$(yarn global dir 2>/dev/null) || [ ! -d "$global_dir" ]; then
+    fancy_echo "Skipping yarn because this version has no global packages"
+    return
+  fi
+
+  run_in_background yarn yarn_upgrade_global "$global_dir"
+}
+
+mas_up() {
+  entrypoint mas || return 0
+
+  fancy_echo "Upgrading Mac App Store apps"
+  run_in_background mas mas upgrade
+}
+
+backup_fish() {
+  local -r fish_functions="$HOME/.config/fish/functions"
+  local backup_dir
+
+  if [ ! -d "$fish_functions" ]; then
+    fancy_echo "Skipping fish backup because directory $fish_functions does not exist"
+    return
+  fi
+
+  backup_dir=$(mktemp -d "${TMPDIR:-/tmp}/fish_functions.XXXXXX") || return
+  fancy_echo "Backing up $fish_functions to $backup_dir"
+  cp -R "$fish_functions" "$backup_dir"
 }
 
 fisher_up() {
-  entrypoint fish || return
+  entrypoint fish || return 0
+
+  if ! fish -c "type -q fisher"; then
+    fancy_echo "Skipping fisher"
+    return
+  fi
 
   backup_fish
 
   fancy_echo "Updating fisher"
-  fish -c "fisher update" &>"$LOG_DIR"/fisher.log &
+  run_in_background fisher fish -c "fisher update"
 }
 
 gem_up() {
-  entrypoint gem || return
+  entrypoint gem || return 0
 
   fancy_echo "Updating user gems"
-  gem update --user-install &>"$LOG_DIR"/gem.log &
+  run_in_background gem gem update --user-install
 }
 
 rcup_up() {
-  entrypoint rcup || return
+  entrypoint rcup || return 0
 
   fancy_echo "Updating dotfiles using rcup"
-  rcup &>"$LOG_DIR"/rcup.log &
+  run_in_background rcup rcup
 }
 
 tldr_up() {
-  entrypoint tldr || return
+  entrypoint tldr || return 0
 
   fancy_echo "Updating tldr"
-  tldr --update &>"$LOG_DIR"/tldr.log &
+  run_in_background tldr tldr --update
 }
 
 z_up() {
-  entrypoint z || return
+  # z is a fish function, not a binary
+  if ! command -v fish >/dev/null || ! fish -c "functions -q z"; then
+    fancy_echo "Skipping z"
+    return
+  fi
 
   # Removes directories that no longer exist in ~/.local/share/z/data
   fancy_echo "Cleaning z cache"
-  z --clean &>"$LOG_DIR"/z.log &
+  run_in_background z fish -c "z --clean"
 }
 
 gh_up() {
-  entrypoint gh || return
+  entrypoint gh || return 0
 
-  fancy_echo "Update gh copilot extension"
-  # Command from https://github.com/github/gh-copilot
-  gh extension install github/gh-copilot --force
+  # Upgrading fails when no extension is installed
+  if [ -z "$(gh extension list)" ]; then
+    fancy_echo "Skipping gh extensions because none is installed"
+    return
+  fi
+
+  fancy_echo "Upgrading gh extensions"
+  gh extension upgrade --all || FAILED_STEPS+=("gh")
 }
 
 # VSCode
@@ -156,11 +251,17 @@ main() {
   gem_up
   rcup_up
   tldr_up
+  z_up
   brew_up
   gh_up
-  z_up
-  wait
-  fancy_echo "Hooray! Everything up-to-date." && exit 0
+  wait_for_background
+
+  if [ "${#FAILED_STEPS[@]}" -gt 0 ]; then
+    fancy_echo "Failed: ${FAILED_STEPS[*]}. See logs in $LOG_DIR"
+    exit 1
+  fi
+
+  fancy_echo "Hooray! Everything up-to-date."
 }
 
 main "$@"

@@ -18,7 +18,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- My first-rate module
+- Upgrade all `gh` extensions.
+- List failed steps at the end and exit with code `1`.
+
+### Changed
+
+- Skip yarn when the installed version has no global packages.
+- Back up fish functions to a new temporary directory on every run.
+
+### Removed
+
+- Installation of the deprecated `gh-copilot` extension.
+
+### Fixed
+
+- Upgrade the remaining Homebrew formulae when one fails to upgrade.
+- Clean the `z` cache, which was always skipped.
 
 [unreleased]: https://github.com/rodrigobdz/up-mac/compare/...HEAD
 <!-- Example: https://github.com/rodrigobdz/up-mac/compare/v1.0.0...HEAD -->
